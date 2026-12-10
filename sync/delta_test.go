@@ -188,8 +188,8 @@ func TestDeltaSendBatch_AuthHeader(t *testing.T) {
 	if err := sendBatchToCloud(context.Background(), srv.URL, "secret-xyz", batch); err != nil {
 		t.Fatalf("sendBatchToCloud: %v", err)
 	}
-	if gotAuth != "Bearer secret-xyz" {
-		t.Errorf("Authorization = %q, want Bearer secret-xyz", gotAuth)
+	if gotAuth != "token secret-xyz" {
+		t.Errorf("Authorization = %q, want token secret-xyz", gotAuth)
 	}
 }
 
@@ -202,19 +202,8 @@ func TestDeltaSendBatch_PostsToSyncDataPath(t *testing.T) {
 	defer srv.Close()
 
 	_ = sendBatchToCloud(context.Background(), srv.URL, "tok", SyncBatch{CompanyID: "c1", BatchID: "b1"})
-	if !strings.HasSuffix(gotPath, "/connector/sync-data") {
-		t.Errorf("path = %q, want /connector/sync-data", gotPath)
-	}
-}
-
-func TestDeltaSendBatch_Accepts201(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusCreated)
-	}))
-	defer srv.Close()
-
-	if err := sendBatchToCloud(context.Background(), srv.URL, "tok", SyncBatch{}); err != nil {
-		t.Errorf("expected nil error for 201, got: %v", err)
+	if !strings.HasSuffix(gotPath, "/api/method/tally_erpnext_sync.api.connector.sync_data") {
+		t.Errorf("path = %q, want .../connector.sync_data", gotPath)
 	}
 }
 

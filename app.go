@@ -9,12 +9,11 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
-	"runtime"
 	"strings"
 	"time"
 
 	tbsync "github.com/tallybridge/connector/sync"
+	"github.com/tallybridge/connector/site"
 	"github.com/tallybridge/connector/store"
 	"github.com/tallybridge/connector/tally"
 	"github.com/tallybridge/connector/tally/reader"
@@ -149,94 +148,11 @@ func (a *App) SaveERPNextSettings(gstin, warehouse, costCenter string) error {
 	return nil
 }
 
-// SetupERPNextWebhooks creates TallyBridge webhooks in ERPNext for the on_submit and
-// on_cancel events of Sales Invoice, Purchase Invoice, Payment Entry, and Journal Entry.
-// Webhooks post to {cloudUrl}/webhook/erpnext. Skips doctypes that already have a
-// TallyBridge webhook. Returns counts of created, skipped, and errored webhooks.
+// SetupERPNextWebhooks is kept for the UI's sake. The Tally ERPNext Sync app on the site reacts to
+// document events itself, so no webhooks are needed any more.
 func (a *App) SetupERPNextWebhooks() map[string]interface{} {
-	cloudURL := a.db.GetConfig("cloud_url")
-	if cloudURL == "" {
-		return map[string]interface{}{"status": "error", "message": "Cloud URL not configured — complete setup first"}
-	}
-	webhookURL := strings.TrimRight(cloudURL, "/") + "/webhook/erpnext"
-
-	type webhookSpec struct {
-		Doctype string
-		Event   string
-	}
-	specs := []webhookSpec{
-		{"Sales Invoice", "on_submit"},
-		{"Sales Invoice", "on_cancel"},
-		{"Purchase Invoice", "on_submit"},
-		{"Purchase Invoice", "on_cancel"},
-		{"Payment Entry", "on_submit"},
-		{"Payment Entry", "on_cancel"},
-		{"Journal Entry", "on_submit"},
-		{"Journal Entry", "on_cancel"},
-	}
-
-	created, skipped, errCount := 0, 0, 0
-	var errMsgs []string
-
-	for _, spec := range specs {
-		// Check if a webhook for this doctype+event already points to our URL
-		checkPath := fmt.Sprintf(
-			`/api/resource/Webhook?filters=[[%%22webhook_doctype%%22,%%22=%%22,%%22%s%%22],[%%22webhook_docevent%%22,%%22=%%22,%%22%s%%22],[%%22request_url%%22,%%22like%%22,%%22%%25/webhook/erpnext%%25%%22]]&fields=[%%22name%%22]&limit=1`,
-			url.QueryEscape(spec.Doctype), url.QueryEscape(spec.Event),
-		)
-		existData, existStatus, _ := a.erpCall("GET", checkPath, nil)
-		if existStatus == 200 {
-			var existResp struct {
-				Data []struct{ Name string `json:"name"` } `json:"data"`
-			}
-			if json.Unmarshal(existData, &existResp) == nil && len(existResp.Data) > 0 {
-				skipped++
-				continue
-			}
-		}
-
-		webhookName := fmt.Sprintf("TALLYBRIDGE-%s-%s", strings.ReplaceAll(spec.Doctype, " ", "-"), spec.Event)
-		body := map[string]interface{}{
-			"doctype":           "Webhook",
-			"name":              webhookName,
-			"webhook_doctype":   spec.Doctype,
-			"webhook_docevent":  spec.Event,
-			"request_url":       webhookURL,
-			"request_structure": "Form URL-Encoded",
-			"enabled":           1,
-			// Use .get() to avoid AttributeError if custom field missing during validation
-			"condition": "doc.get('custom_sync_source') != 'TALLYBRIDGE'",
-		}
-		respData, status, err := a.erpCall("POST", "/api/resource/Webhook", body)
-		switch {
-		case err != nil:
-			errCount++
-			errMsgs = append(errMsgs, fmt.Sprintf("%s %s: %v", spec.Doctype, spec.Event, err))
-		case status == 200 || status == 201:
-			created++
-		default:
-			errCount++
-			snippet := string(respData)
-			if len(snippet) > 200 {
-				snippet = snippet[:200]
-			}
-			errMsgs = append(errMsgs, fmt.Sprintf("%s %s: HTTP %d — %s", spec.Doctype, spec.Event, status, snippet))
-		}
-	}
-
-	status := "ok"
-	if errCount > 0 && created == 0 {
-		status = "error"
-	} else if errCount > 0 {
-		status = "partial"
-	}
-	return map[string]interface{}{
-		"status":  status,
-		"created": created,
-		"skipped": skipped,
-		"errors":  errCount,
-		"details": strings.Join(errMsgs, "\n"),
-	}
+	return map[string]interface{}{"status": "ok", "created": 0, "skipped": 0, "errors": 0,
+		"details": "Not needed: the Tally ERPNext Sync app on your site handles ERPNext events directly"}
 }
 
 // TestERPNextConnection tests the ERPNext API credentials locally from the connector
@@ -422,142 +338,76 @@ func (a *App) GetAllMappingConfigs() map[string]string {
 	return a.db.GetAllMappingConfigs(companyID)
 }
 
-// RegisterWithCloud registers this connector with the cloud middleware.
-// It POSTs to /connector/register, stores the returned machineToken and companyId
-// in SQLite, and returns status to the UI.
+// siteClient returns a client for the ERPNext site the connector is registered with.
+func (a *App) siteClient() *site.Client {
+	return site.FromToken(a.db.GetConfig("cloud_url"), a.db.GetConfig("machine_token"))
+}
+
+// RegisterWithCloud links this Tally company to the Tally ERPNext Sync app on the customer's ERPNext
+// site. cloudURL is the site URL (falls back to the ERPNext URL saved in setup); the API key and secret
+// saved in setup are the credentials. The name is kept so the UI bindings keep working.
 func (a *App) RegisterWithCloud(cloudURL, companyName string) map[string]interface{} {
-	// Get or generate a stable machine ID
-	machineID := a.db.GetConfig("machine_id")
-	if machineID == "" {
-		hostname, _ := os.Hostname()
-		machineID = fmt.Sprintf("%s-%d", hostname, time.Now().UnixNano())
-		_ = a.db.SetConfig("machine_id", machineID)
+	siteURL := strings.TrimRight(a.db.GetConfig("erpnext_url"), "/")
+	if siteURL == "" {
+		siteURL = strings.TrimRight(cloudURL, "/")
+	}
+	key, secret := a.db.GetConfig("erpnext_api_key"), a.db.GetConfig("erpnext_api_secret")
+	if siteURL == "" || key == "" || secret == "" {
+		return map[string]interface{}{"status": "error", "message": "Enter the ERPNext URL, API key and API secret first"}
 	}
 
-	// If the company name has changed, clear the old company's cached mappings
-	// and credentials so the new company starts fresh.
 	previousCompany := a.db.GetConfig("company_tally_name")
 	if previousCompany != "" && previousCompany != companyName {
-		oldCompanyID := a.db.GetConfig("company_id")
-		if oldCompanyID != "" {
-			_ = a.db.ClearMappingConfig(oldCompanyID)
+		if oldID := a.db.GetConfig("company_id"); oldID != "" {
+			_ = a.db.ClearMappingConfig(oldID)
 		}
-		_ = a.db.SetConfig("machine_token", "")
-		_ = a.db.SetConfig("company_id", "")
 		fmt.Printf("[RegisterWithCloud] Company changed from %q to %q — cleared old state\n", previousCompany, companyName)
 	}
 
-	// Cloud is the source of truth for all mappings.
-	// Registration only sends identity — no local mapping data.
-	body := map[string]interface{}{
-		"machineId":   machineID,
-		"companyName": companyName,
-		"osInfo":      runtime.GOOS + "/" + runtime.GOARCH,
+	cl := site.New(siteURL, key, secret)
+	ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+	defer cancel()
+	if err := cl.Ping(ctx); err != nil {
+		return map[string]interface{}{"status": "error", "message": "Could not reach the Tally ERPNext Sync app: " + err.Error() +
+			". Is the app installed on the site and does the API user have the Tally Connector role?"}
 	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return map[string]interface{}{"status": "error", "message": "Failed to encode request: " + err.Error()}
+	params := map[string]interface{}{"tally_company": companyName, "connector_version": tbsync.ConnectorVersion}
+	if c := a.db.GetConfig("erpnext_company"); c != "" {
+		params["erpnext_company"] = c
 	}
-
-	req, err := http.NewRequestWithContext(a.ctx, "POST", cloudURL+"/connector/register", bytes.NewReader(payload))
-	if err != nil {
-		return map[string]interface{}{"status": "error", "message": "Failed to create request: " + err.Error()}
+	if g := a.db.GetConfig("erpnext_gstin"); g != "" {
+		params["company_gstin"] = g
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	httpClient := &http.Client{Timeout: 15 * time.Second}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return map[string]interface{}{"status": "error", "message": "Cloud unreachable: " + err.Error()}
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		return map[string]interface{}{
-			"status":  "error",
-			"message": fmt.Sprintf("Cloud returned HTTP %d: %s", resp.StatusCode, string(respBody)),
-		}
-	}
-
-	var result struct {
-		MachineToken string `json:"machineToken"`
-		CompanyID    string `json:"companyId"`
-		CloudConfig  struct {
-			PollIntervalMinutes int `json:"pollIntervalMinutes"`
-		} `json:"cloudConfig"`
-	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return map[string]interface{}{"status": "error", "message": "Failed to parse cloud response: " + err.Error()}
-	}
-
-	// Persist registration credentials
-	_ = a.db.SetConfig("machine_token", result.MachineToken)
-	_ = a.db.SetConfig("company_id", result.CompanyID)
-	_ = a.db.SetConfig("cloud_url", cloudURL)
-	_ = a.db.SetConfig("company_tally_name", companyName)
-	_ = a.db.SetConfig("poll_interval_minutes", fmt.Sprintf("%d", result.CloudConfig.PollIntervalMinutes))
-	_ = a.db.SetConfig("last_registered_at", time.Now().Format(time.RFC3339))
-
-	fmt.Printf("Registered with cloud: companyId=%s\n", result.CompanyID)
-
-	// Pull cloud-seeded defaults (GST mappings, voucher types) into local cache.
-	// This is a best-effort call — if it fails the next sync will retry.
-	go func() {
-		if r := a.GetCloudConfig(); r["status"] != "ok" {
-			fmt.Printf("[RegisterWithCloud] GetCloudConfig after registration: %v\n", r["message"])
-		}
-	}()
-
-	return map[string]interface{}{
-		"status":    "ok",
-		"companyId": result.CompanyID,
-		"message":   "Registered successfully",
-	}
-}
-
-// GetCloudConfig pulls the latest config from the cloud platform and stores
-// account/GST/voucher-type/godown mappings into the local mapping_config SQLite table.
-func (a *App) GetCloudConfig() map[string]interface{} {
-	data, status, err := a.cloudCall("GET", "/connector/config", nil)
-	if err != nil {
+	var reg map[string]interface{}
+	if err := cl.Call(ctx, "register", params, &reg); err != nil {
 		return map[string]interface{}{"status": "error", "message": err.Error()}
 	}
-	if status != 200 {
-		return map[string]interface{}{"status": "error", "message": fmt.Sprintf("cloud returned %d", status)}
+
+	// The Tally company name is the identity the site knows this connector by.
+	_ = a.db.SetConfig("cloud_url", siteURL)
+	_ = a.db.SetConfig("machine_token", key+":"+secret)
+	_ = a.db.SetConfig("company_id", companyName)
+	_ = a.db.SetConfig("company_tally_name", companyName)
+	_ = a.db.SetConfig("poll_interval_minutes", "5")
+	_ = a.db.SetConfig("last_registered_at", time.Now().Format(time.RFC3339))
+	fmt.Printf("Registered with %s: tally company %q -> ERPNext company %v\n", siteURL, companyName, reg["erpnext_company"])
+	return map[string]interface{}{"status": "ok", "companyId": companyName, "message": "Registered successfully"}
+}
+
+// GetCloudConfig checks the site still knows this company. Mappings now live in the Tally Company Config
+// document on the site, so there is nothing to cache locally.
+func (a *App) GetCloudConfig() map[string]interface{} {
+	company := a.db.GetConfig("company_id")
+	if company == "" {
+		return map[string]interface{}{"status": "error", "message": "Not registered"}
 	}
-	var resp struct {
-		AccountMappings         map[string]interface{} `json:"accountMappings"`
-		GstLedgerMappings       map[string]interface{} `json:"gstLedgerMappings"`
-		VoucherTypeMappings     map[string]interface{} `json:"voucherTypeMappings"`
-		GodownWarehouseMappings map[string]interface{} `json:"godownWarehouseMappings"`
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+	defer cancel()
+	var cfg map[string]interface{}
+	if err := a.siteClient().Call(ctx, "get_config", map[string]interface{}{"tally_company": company}, &cfg); err != nil {
+		return map[string]interface{}{"status": "error", "message": err.Error()}
 	}
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return map[string]interface{}{"status": "error", "message": "parse error: " + err.Error()}
-	}
-	// Cache each section into the local mapping_config table scoped by company.
-	companyID := a.db.GetConfig("company_id")
-	if resp.AccountMappings != nil {
-		if b, err := json.Marshal(resp.AccountMappings); err == nil {
-			_ = a.db.SetMappingConfig(companyID, "account_coa", string(b))
-		}
-	}
-	if resp.GstLedgerMappings != nil {
-		if b, err := json.Marshal(resp.GstLedgerMappings); err == nil {
-			_ = a.db.SetMappingConfig(companyID, "gst_ledger", string(b))
-		}
-	}
-	if resp.VoucherTypeMappings != nil {
-		if b, err := json.Marshal(resp.VoucherTypeMappings); err == nil {
-			_ = a.db.SetMappingConfig(companyID, "voucher_types", string(b))
-		}
-	}
-	if resp.GodownWarehouseMappings != nil {
-		if b, err := json.Marshal(resp.GodownWarehouseMappings); err == nil {
-			_ = a.db.SetMappingConfig(companyID, "godown_warehouse", string(b))
-		}
-	}
-	return map[string]interface{}{"status": "ok", "message": "Config pulled from cloud"}
+	return map[string]interface{}{"status": "ok", "message": "Configuration is managed on your ERPNext site", "config": cfg}
 }
 
 // StartBackgroundSync reads registration credentials from SQLite and starts
@@ -1000,79 +850,8 @@ func (a *App) SaveERPNextMapping(erpCompany string) error {
 	return a.db.SetConfig("erpnext_company", erpCompany)
 }
 
-// SyncNow triggers an immediate sync cycle from the UI.
-// If fullSync is true, the watermark is reset so all vouchers within the
-// configured FY date range are re-sent to the cloud (full historical import).
-// If fullSync is false, only vouchers altered since the last sync are sent.
-// PushMappingsToCloud sends the connector's locally-configured mapping sections
-// and ERPNext credentials to the cloud via PUT /connector/config.
-// Call this on every sync so the cloud always has up-to-date config.
-func (a *App) PushMappingsToCloud() error {
-	cloudURL := a.db.GetConfig("cloud_url")
-	token := a.db.GetConfig("machine_token")
-	companyID := a.db.GetConfig("company_id")
-	if cloudURL == "" || token == "" || companyID == "" {
-		return fmt.Errorf("not registered with cloud")
-	}
-
-	// Push ERPNext credentials + any locally-configured account mappings.
-	// Cloud uses || (JSONB merge) so cloud UI edits always win — local entries
-	// only add new keys, never overwrite existing ones.
-	// GST and voucher type mappings are auto-seeded by autoFetchAndSeedCompany,
-	// so we only push account_coa (user-configured specific ledger overrides).
-	accountMappings := make(map[string]interface{})
-	if raw := a.db.GetMappingConfig(companyID, "account_coa"); raw != "{}" {
-		var parsed map[string]interface{}
-		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
-			for k, v := range parsed {
-				if len(k) > 0 && k[0] == '_' {
-					continue // strip meta keys like _type
-				}
-				if v == "" || v == nil {
-					continue // strip empty values
-				}
-				accountMappings[k] = v
-			}
-		}
-	}
-
-	body := map[string]interface{}{
-		"companyId":         companyID,
-		"erpnextUrl":        a.db.GetConfig("erpnext_url"),
-		"erpnextApiKey":     a.db.GetConfig("erpnext_api_key"),
-		"erpnextApiSecret":  a.db.GetConfig("erpnext_api_secret"),
-		"erpnextCompany":    a.db.GetConfig("erpnext_company"),
-		"erpnextGstin":      a.db.GetConfig("erpnext_gstin"),
-		"erpnextWarehouse":  a.db.GetConfig("erpnext_warehouse"),
-		"erpnextCostCenter": a.db.GetConfig("erpnext_cost_center"),
-		"accountMappings":   accountMappings,
-	}
-
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(a.ctx, "PUT", cloudURL+"/connector/config", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("PUT /connector/config: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("cloud returned %d: %s", resp.StatusCode, string(body))
-	}
-	return nil
-}
+// PushMappingsToCloud is a no-op: mappings are edited on the ERPNext site (Tally Company Config).
+func (a *App) PushMappingsToCloud() error { return nil }
 
 func (a *App) SyncNow(fullSync bool) map[string]interface{} {
 	cloudURL := a.db.GetConfig("cloud_url")
@@ -1158,12 +937,9 @@ func (a *App) GetServiceStatus() map[string]interface{} {
 	// Cloud
 	cloudURL := a.db.GetConfig("cloud_url")
 	if cloudURL != "" {
-		cl := &http.Client{Timeout: 5 * time.Second}
-		resp, err := cl.Get(cloudURL + "/health")
-		cloudOnline := err == nil && resp != nil && resp.StatusCode == 200
-		if resp != nil {
-			resp.Body.Close()
-		}
+		pctx, pcancel := context.WithTimeout(a.ctx, 5*time.Second)
+		cloudOnline := a.siteClient().Ping(pctx) == nil
+		pcancel()
 		result["cloud"] = map[string]interface{}{
 			"online": cloudOnline,
 			"url":    cloudURL,
@@ -1397,59 +1173,20 @@ func (a *App) erpCallRaw(method, path string, body []byte) ([]byte, int, error) 
 	return data, resp.StatusCode, nil
 }
 
-// cloudCall makes an authenticated HTTP call to the cloud platform.
-func (a *App) cloudCall(method, path string, body interface{}) ([]byte, int, error) {
-	cloudURL := a.db.GetConfig("cloud_url")
-	token := a.db.GetConfig("machine_token")
-	if cloudURL == "" {
-		return nil, 0, fmt.Errorf("cloud URL not configured")
-	}
-	var reqBody io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return nil, 0, err
-		}
-		reqBody = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(a.ctx, method, cloudURL+path, reqBody)
-	if err != nil {
-		return nil, 0, err
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	cl := &http.Client{Timeout: 10 * time.Second}
-	resp, err := cl.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	return data, resp.StatusCode, nil
-}
 
-// GetSyncExceptions fetches recent sync exceptions from the cloud platform.
+// GetSyncExceptions fetches recent sync exceptions from the ERPNext site.
 func (a *App) GetSyncExceptions(limit int) []map[string]interface{} {
-	companyID := a.db.GetConfig("company_id")
-	if companyID == "" {
+	company := a.db.GetConfig("company_id")
+	if company == "" {
 		return []map[string]interface{}{}
 	}
 	if limit <= 0 {
 		limit = 100
 	}
-	path := fmt.Sprintf("/connector/exceptions?limit=%d", limit)
-	data, status, err := a.cloudCall("GET", path, nil)
-	if err != nil || status != 200 {
-		return []map[string]interface{}{}
-	}
 	var resp struct {
 		Exceptions []map[string]interface{} `json:"exceptions"`
 	}
-	if json.Unmarshal(data, &resp) != nil || resp.Exceptions == nil {
+	if err := a.siteClient().Call(a.ctx, "exceptions", map[string]interface{}{"tally_company": company, "limit": limit}, &resp); err != nil || resp.Exceptions == nil {
 		return []map[string]interface{}{}
 	}
 	return resp.Exceptions
@@ -1488,44 +1225,35 @@ func (a *App) GetTallyCounts() map[string]interface{} {
 	return map[string]interface{}{"status": "ok", "counts": counts}
 }
 
-// ReprocessException triggers reprocessing of a specific exception (or all if id == "all").
+// ReprocessException re-runs the voucher behind an exception (or all open ones when id == "all").
 func (a *App) ReprocessException(exceptionId string) map[string]interface{} {
-	companyID := a.db.GetConfig("company_id")
-	if companyID == "" {
-		return map[string]interface{}{"status": "error", "message": "Not registered with cloud"}
+	company := a.db.GetConfig("company_id")
+	if company == "" {
+		return map[string]interface{}{"status": "error", "message": "Not registered"}
 	}
-	body := map[string]interface{}{"companyId": companyID}
+	params := map[string]interface{}{"tally_company": company}
 	if exceptionId != "" && exceptionId != "all" {
-		body["exceptionIds"] = []string{exceptionId}
+		params["exception_ids"] = []string{exceptionId}
 	}
-	data, status, err := a.cloudCall("POST", "/connector/reprocess-exceptions", body)
-	if err != nil {
+	if err := a.siteClient().Call(a.ctx, "reprocess", params, nil); err != nil {
 		return map[string]interface{}{"status": "error", "message": err.Error()}
-	}
-	if status != 200 {
-		return map[string]interface{}{"status": "error", "message": fmt.Sprintf("Cloud returned %d: %s", status, string(data))}
 	}
 	return map[string]interface{}{"status": "ok", "message": "Reprocessing triggered"}
 }
 
-// GetSyncHistory fetches recent sync records from the cloud platform.
+// GetSyncHistory fetches recent per-voucher sync results from the ERPNext site.
 func (a *App) GetSyncHistory(limit int) []map[string]interface{} {
-	companyID := a.db.GetConfig("company_id")
-	if companyID == "" {
+	company := a.db.GetConfig("company_id")
+	if company == "" {
 		return []map[string]interface{}{}
 	}
 	if limit <= 0 {
 		limit = 200
 	}
-	path := fmt.Sprintf("/connector/sync-records?limit=%d", limit)
-	data, status, err := a.cloudCall("GET", path, nil)
-	if err != nil || status != 200 {
-		return []map[string]interface{}{}
-	}
 	var resp struct {
 		Records []map[string]interface{} `json:"records"`
 	}
-	if json.Unmarshal(data, &resp) != nil || resp.Records == nil {
+	if err := a.siteClient().Call(a.ctx, "sync_records", map[string]interface{}{"tally_company": company, "limit": limit}, &resp); err != nil || resp.Records == nil {
 		return []map[string]interface{}{}
 	}
 	return resp.Records
@@ -1609,13 +1337,10 @@ func (a *App) GetDiagnostics() map[string]interface{} {
 	cloudURL := a.db.GetConfig("cloud_url")
 	if cloudURL != "" {
 		start := time.Now()
-		cl := &http.Client{Timeout: 5 * time.Second}
-		resp, err := cl.Get(cloudURL + "/health")
+		pctx, pcancel := context.WithTimeout(a.ctx, 5*time.Second)
+		cloudOnline := a.siteClient().Ping(pctx) == nil
+		pcancel()
 		latency := time.Since(start).Milliseconds()
-		cloudOnline := err == nil && resp != nil && resp.StatusCode == 200
-		if resp != nil {
-			resp.Body.Close()
-		}
 		result["cloud"] = map[string]interface{}{
 			"online":  cloudOnline,
 			"latency": latency,

@@ -263,18 +263,6 @@ func TestSendBatchToCloud_Success(t *testing.T) {
 	}
 }
 
-func TestSendBatchToCloud_201Accepted(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusCreated)
-	}))
-	defer server.Close()
-
-	batch := SyncBatch{CompanyID: "cmp", BatchID: "b", ToTimestamp: "20240101"}
-	if err := sendBatchToCloud(t.Context(), server.URL, "", batch); err != nil {
-		t.Fatalf("sendBatchToCloud with 201: %v", err)
-	}
-}
-
 func TestSendBatchToCloud_ServerError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -299,15 +287,18 @@ func TestSendBatchToCloud_AuthHeader(t *testing.T) {
 	batch := SyncBatch{CompanyID: "cmp", BatchID: "b", ToTimestamp: "20240101"}
 	_ = sendBatchToCloud(t.Context(), server.URL, "secret-token-xyz", batch)
 
-	if gotAuth != "Bearer secret-token-xyz" {
-		t.Errorf("Authorization header: got %q, want %q", gotAuth, "Bearer secret-token-xyz")
+	if gotAuth != "token secret-token-xyz" {
+		t.Errorf("Authorization header: got %q, want %q", gotAuth, "token secret-token-xyz")
 	}
 }
 
 func TestSendBatchToCloud_BatchPayloadFields(t *testing.T) {
-	var received SyncBatch
+	var envelope struct {
+		TallyCompany string    `json:"tally_company"`
+		Batch        SyncBatch `json:"batch"`
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -321,7 +312,11 @@ func TestSendBatchToCloud_BatchPayloadFields(t *testing.T) {
 		FromTimestamp: "20240101000000",
 		ToTimestamp:   "20240401000000",
 	}
-	_ = sendBatchToCloud(t.Context(), server.URL, "", batch)
+	_ = sendBatchToCloud(t.Context(), server.URL, "key:secret", batch)
+	received := envelope.Batch
+	if envelope.TallyCompany != "company-abc" {
+		t.Errorf("tally_company: got %q", envelope.TallyCompany)
+	}
 
 	if received.CompanyID != "company-abc" {
 		t.Errorf("CompanyID: got %q", received.CompanyID)
@@ -346,10 +341,10 @@ func TestSendBatchToCloud_PostsToSyncDataEndpoint(t *testing.T) {
 	defer server.Close()
 
 	batch := SyncBatch{CompanyID: "c", BatchID: "b", ToTimestamp: "20240101"}
-	_ = sendBatchToCloud(t.Context(), server.URL, "", batch)
+	_ = sendBatchToCloud(t.Context(), server.URL, "key:secret", batch)
 
-	if gotPath != "/connector/sync-data" {
-		t.Errorf("path: got %q, want /connector/sync-data", gotPath)
+	if gotPath != "/api/method/tally_erpnext_sync.api.connector.sync_data" {
+		t.Errorf("path: got %q, want .../connector.sync_data", gotPath)
 	}
 }
 
@@ -362,7 +357,7 @@ func TestSendBatchToCloud_ContentTypeJSON(t *testing.T) {
 	defer server.Close()
 
 	batch := SyncBatch{CompanyID: "c", BatchID: "b", ToTimestamp: "20240101"}
-	_ = sendBatchToCloud(t.Context(), server.URL, "", batch)
+	_ = sendBatchToCloud(t.Context(), server.URL, "key:secret", batch)
 
 	if gotCT != "application/json" {
 		t.Errorf("Content-Type: got %q, want application/json", gotCT)

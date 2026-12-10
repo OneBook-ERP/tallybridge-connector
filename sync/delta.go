@@ -1,15 +1,13 @@
 package sync
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
+	"github.com/tallybridge/connector/site"
 	"github.com/tallybridge/connector/store"
 	"github.com/tallybridge/connector/tally"
 	"github.com/tallybridge/connector/tally/reader"
@@ -432,33 +430,12 @@ func DeltaSync(ctx context.Context, client *tally.Client, db *store.Store, cloud
 	return nil
 }
 
+// sendBatchToCloud posts one batch to the Tally ERPNext Sync app on the customer's site.
+// cloudURL is the ERPNext site URL and token is "apiKey:apiSecret"; batch.CompanyID is the Tally
+// company name the site knows this connector by.
 func sendBatchToCloud(ctx context.Context, cloudURL, token string, batch SyncBatch) error {
-	payload, err := json.Marshal(batch)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", cloudURL+"/connector/sync-data", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("cloud rejected sync data: status %d, body: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
+	return site.FromToken(cloudURL, token).Call(ctx, "sync_data", map[string]interface{}{
+		"tally_company": batch.CompanyID,
+		"batch":         batch,
+	}, nil)
 }

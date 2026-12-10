@@ -1,14 +1,12 @@
 package sync
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
+	"github.com/tallybridge/connector/site"
 	"github.com/tallybridge/connector/store"
 	"github.com/tallybridge/connector/tally"
 	"github.com/tallybridge/connector/tally/parser"
@@ -83,11 +81,13 @@ type jobResultBody struct {
 	TallyResponse string `json:"tallyResponse,omitempty"`
 }
 
-// PollAndWriteJobs long-polls the cloud for ERP→Tally jobs, writes them to Tally,
-// and reports the result back. Runs in a tight loop until ctx is cancelled.
-func PollAndWriteJobs(ctx context.Context, client *tally.Client, db *store.Store, cloudURL, token, companyID string) {
-	httpClient := &http.Client{Timeout: 40 * time.Second}
+// pollInterval is how long to wait between checks for ERP→Tally jobs. The Frappe site answers
+// immediately (gunicorn workers must not be held open), so the connector short-polls.
+const pollInterval = 10 * time.Second
 
+// PollAndWriteJobs asks the site for ERP→Tally jobs, writes them to Tally, and reports the
+// result back. Runs until ctx is cancelled.
+func PollAndWriteJobs(ctx context.Context, client *tally.Client, db *store.Store, cloudURL, token, companyID string) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -95,51 +95,31 @@ func PollAndWriteJobs(ctx context.Context, client *tally.Client, db *store.Store
 		default:
 		}
 
-		jobs, err := pollJobs(ctx, httpClient, cloudURL, token, companyID)
+		jobs, err := pollJobs(ctx, cloudURL, token, companyID)
 		if err != nil {
-			// Don't spam logs on network hiccups — just wait and retry
+			fmt.Printf("Reverse sync: polling jobs failed: %v\n", err)
+		}
+		for _, job := range jobs {
+			result := executeJob(ctx, client, db, job)
+			if reportErr := reportResult(ctx, cloudURL, token, companyID, result); reportErr != nil {
+				fmt.Printf("Reverse sync: failed to report job result %s: %v\n", job.JobID, reportErr)
+			}
+		}
+		if len(jobs) == 0 || err != nil {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(5 * time.Second):
-			}
-			continue
-		}
-
-		for _, job := range jobs {
-			result := executeJob(ctx, client, db, job)
-			if reportErr := reportResult(ctx, httpClient, cloudURL, token, companyID, result); reportErr != nil {
-				fmt.Printf("Reverse sync: failed to report job result %s: %v\n", job.JobID, reportErr)
+			case <-time.After(pollInterval):
 			}
 		}
 	}
 }
 
-// pollJobs calls GET /connector/jobs/pending with a 30-second timeout.
-func pollJobs(ctx context.Context, httpClient *http.Client, cloudURL, token, companyID string) ([]pendingJob, error) {
-	url := fmt.Sprintf("%s/connector/jobs/pending?companyId=%s&timeout=30", cloudURL, companyID)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("jobs/pending returned %d: %s", resp.StatusCode, string(body))
-	}
-
-	var result pendingJobsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode jobs response: %w", err)
-	}
-	return result.Jobs, nil
+// pollJobs asks the site for pending ERP→Tally jobs.
+func pollJobs(ctx context.Context, cloudURL, token, companyID string) ([]pendingJob, error) {
+	var jobs []pendingJob
+	err := site.FromToken(cloudURL, token).Call(ctx, "pending_jobs", map[string]interface{}{"tally_company": companyID}, &jobs)
+	return jobs, err
 }
 
 // executeJob converts the job payload to Tally XML and writes it.
@@ -284,30 +264,11 @@ func toWriterVoucherInput(in TallyVoucherInput) (writer.VoucherInput, error) {
 	}, nil
 }
 
-// reportResult POSTs the job outcome to POST /connector/sync-result.
-func reportResult(ctx context.Context, httpClient *http.Client, cloudURL, token, companyID string, result jobResultBody) error {
+// reportResult tells the site how a job turned out.
+func reportResult(ctx context.Context, cloudURL, token, companyID string, result jobResultBody) error {
 	result.CompanyID = companyID
-	payload, err := json.Marshal(result)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", cloudURL+"/connector/sync-result", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("sync-result returned %d: %s", resp.StatusCode, string(body))
-	}
-	return nil
+	return site.FromToken(cloudURL, token).Call(ctx, "job_result", map[string]interface{}{
+		"tally_company": companyID,
+		"result":        result,
+	}, nil)
 }
