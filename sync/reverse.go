@@ -1,93 +1,46 @@
 package sync
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"strings"
 	"time"
 
+	"github.com/tallybridge/connector/site"
 	"github.com/tallybridge/connector/store"
 	"github.com/tallybridge/connector/tally"
 	"github.com/tallybridge/connector/tally/parser"
-	"github.com/tallybridge/connector/tally/writer"
 )
 
-// TallyVoucherInput matches the JSON job payload produced by the platform's
-// erp-to-tally transforms. Field names match the TypeScript interface exactly.
-type TallyVoucherInput struct {
-	Action           string                    `json:"action"`
-	GUID             string                    `json:"guid"`
-	VoucherType      string                    `json:"voucherType"`
-	ObjView          string                    `json:"objView"`
-	Date             string                    `json:"date"` // yyyymmdd
-	VoucherNumber    string                    `json:"voucherNumber"`
-	ReferenceNumber  string                    `json:"referenceNumber"`
-	ReferenceDate    string                    `json:"referenceDate"` // yyyymmdd
-	PartyLedgerName  string                    `json:"partyLedgerName"`
-	Narration        string                    `json:"narration"`
-	IsInvoice        bool                      `json:"isInvoice"`
-	PlaceOfSupply    string                    `json:"placeOfSupply"`
-	IsRCMApplicable  bool                      `json:"isRCMApplicable"`
-	LedgerEntries    []TallyLedgerEntryInput   `json:"ledgerEntries"`
-	InventoryEntries []TallyInventoryEntryInput `json:"inventoryEntries"`
-}
-
-type TallyLedgerEntryInput struct {
-	LedgerName       string                    `json:"ledgerName"`
-	IsDeemedPositive bool                      `json:"isDeemedPositive"`
-	IsPartyLedger    bool                      `json:"isPartyLedger"`
-	Amount           float64                   `json:"amount"`
-	BillAllocations  []TallyBillAllocationInput `json:"billAllocations"`
-}
-
-type TallyBillAllocationInput struct {
-	Name     string  `json:"name"`
-	BillType string  `json:"billType"`
-	Amount   float64 `json:"amount"`
-	DueDate  string  `json:"dueDate"`
-}
-
-type TallyInventoryEntryInput struct {
-	StockItemName string  `json:"stockItemName"`
-	Rate          float64 `json:"rate"`
-	RateUOM       string  `json:"rateUOM"`
-	Amount        float64 `json:"amount"`
-	BilledQty     float64 `json:"billedQty"`
-	BilledQtyUOM  string  `json:"billedQtyUOM"`
-	HSNCode       string  `json:"hsnCode"`
-	AccountLedger string  `json:"accountLedger"`
-}
-
-// pendingJobsResponse is the shape of GET /connector/jobs/pending.
-type pendingJobsResponse struct {
-	Jobs []pendingJob `json:"jobs"`
-}
-
+// pendingJob is one ERPNext→Tally job. The site has already built the finished Tally import XML;
+// Requests are posted to Tally in order (party ledger masters first, then the voucher).
 type pendingJob struct {
-	JobID       string                 `json:"jobId"`
-	Action      string                 `json:"action"`
-	VoucherType string                 `json:"voucherType"`
-	Payload     map[string]interface{} `json:"payload"`
+	JobID       string   `json:"jobId"`
+	Action      string   `json:"action"`
+	VoucherType string   `json:"voucherType"`
+	GUID        string   `json:"guid"`
+	Requests    []string `json:"requests"`
 }
 
-// jobResultBody is the body for POST /connector/sync-result.
+// jobResultBody is what the connector reports back for a job.
 type jobResultBody struct {
 	JobID         string `json:"jobId"`
-	CompanyID     string `json:"companyId"`
 	Status        string `json:"status"` // "SUCCESS" | "ERROR"
-	TallyGUID     string `json:"tallyGuid,omitempty"`
 	ErrorMessage  string `json:"errorMessage,omitempty"`
 	TallyResponse string `json:"tallyResponse,omitempty"`
+	// Retryable marks failures that are not Tally's verdict on the data (Tally closed, network):
+	// the site queues the job again instead of raising an exception.
+	Retryable bool `json:"retryable,omitempty"`
 }
 
-// PollAndWriteJobs long-polls the cloud for ERP→Tally jobs, writes them to Tally,
-// and reports the result back. Runs in a tight loop until ctx is cancelled.
-func PollAndWriteJobs(ctx context.Context, client *tally.Client, db *store.Store, cloudURL, token, companyID string) {
-	httpClient := &http.Client{Timeout: 40 * time.Second}
+// pollInterval is how long to wait between checks for ERP→Tally jobs. The Frappe site answers
+// immediately (gunicorn workers must not be held open), so the connector short-polls.
+const pollInterval = 10 * time.Second
 
+// PollAndWriteJobs asks the site for ERP→Tally jobs, writes them to Tally, and reports the
+// result back. Runs until ctx is cancelled.
+func PollAndWriteJobs(ctx context.Context, client *tally.Client, db *store.Store, cloudURL, token, companyID string) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -95,219 +48,78 @@ func PollAndWriteJobs(ctx context.Context, client *tally.Client, db *store.Store
 		default:
 		}
 
-		jobs, err := pollJobs(ctx, httpClient, cloudURL, token, companyID)
+		jobs, err := pollJobs(ctx, cloudURL, token, companyID)
 		if err != nil {
-			// Don't spam logs on network hiccups — just wait and retry
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-			}
-			continue
+			fmt.Printf("Reverse sync: polling jobs failed: %v\n", err)
 		}
-
 		for _, job := range jobs {
-			result := executeJob(ctx, client, db, job)
-			if reportErr := reportResult(ctx, httpClient, cloudURL, token, companyID, result); reportErr != nil {
+			result := executeJob(ctx, client, job)
+			if reportErr := reportResult(ctx, cloudURL, token, companyID, result); reportErr != nil {
+				// The site hands the job out again once it has been "sent" for too long.
 				fmt.Printf("Reverse sync: failed to report job result %s: %v\n", job.JobID, reportErr)
 			}
 		}
-	}
-}
-
-// pollJobs calls GET /connector/jobs/pending with a 30-second timeout.
-func pollJobs(ctx context.Context, httpClient *http.Client, cloudURL, token, companyID string) ([]pendingJob, error) {
-	url := fmt.Sprintf("%s/connector/jobs/pending?companyId=%s&timeout=30", cloudURL, companyID)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("jobs/pending returned %d: %s", resp.StatusCode, string(body))
-	}
-
-	var result pendingJobsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode jobs response: %w", err)
-	}
-	return result.Jobs, nil
-}
-
-// executeJob converts the job payload to Tally XML and writes it.
-func executeJob(ctx context.Context, client *tally.Client, db *store.Store, job pendingJob) jobResultBody {
-	companyName := db.GetConfig("company_tally_name")
-
-	// Marshal payload back to JSON then decode as TallyVoucherInput
-	payloadJSON, err := json.Marshal(job.Payload)
-	if err != nil {
-		return jobResultBody{JobID: job.JobID, Status: "ERROR", ErrorMessage: "marshal payload: " + err.Error()}
-	}
-
-	var input TallyVoucherInput
-	if err := json.Unmarshal(payloadJSON, &input); err != nil {
-		return jobResultBody{JobID: job.JobID, Status: "ERROR", ErrorMessage: "unmarshal TallyVoucherInput: " + err.Error()}
-	}
-
-	// Build writer.VoucherInput from TallyVoucherInput
-	voucherInput, err := toWriterVoucherInput(input)
-	if err != nil {
-		return jobResultBody{JobID: job.JobID, Status: "ERROR", ErrorMessage: "build VoucherInput: " + err.Error()}
-	}
-	voucherInput.CompanyName = companyName
-
-	// Build XML — BuildVoucher returns the inner VOUCHER element only;
-	// wrap it in a full Import envelope so we can POST directly.
-	xmlBody, err := writer.BuildVoucher(voucherInput)
-	if err != nil {
-		return jobResultBody{JobID: job.JobID, Status: "ERROR", ErrorMessage: "BuildVoucher: " + err.Error()}
-	}
-
-	respBytes, err := client.Post(ctx, xmlBody)
-	if err != nil {
-		return jobResultBody{JobID: job.JobID, Status: "ERROR", ErrorMessage: "Tally import HTTP: " + err.Error()}
-	}
-	respXML := string(respBytes)
-
-	tallyResult, err := parser.ParseTallyError(respXML)
-	if err != nil || tallyResult.Errors > 0 || (tallyResult.LineError != "" && tallyResult.Created == 0 && tallyResult.Altered == 0) {
-		errMsg := fmt.Sprintf("Tally error: %s", tallyResult.LineError)
-		if err != nil {
-			errMsg = err.Error()
-		}
-		fmt.Printf("Reverse sync: Tally rejected job %s: %s\n", job.JobID, errMsg)
-		return jobResultBody{
-			JobID: job.JobID, Status: "ERROR",
-			ErrorMessage: errMsg, TallyResponse: respXML,
-		}
-	}
-
-	action := writer.WriteAction(job.Action)
-	switch action {
-	case writer.ActionCreate:
-		fmt.Printf("Reverse sync: created %s in Tally (job %s, guid %s)\n", job.VoucherType, job.JobID, input.GUID)
-	case writer.ActionAlter:
-		fmt.Printf("Reverse sync: altered %s in Tally (job %s, guid %s)\n", job.VoucherType, job.JobID, input.GUID)
-	case writer.ActionCancel:
-		fmt.Printf("Reverse sync: cancelled %s in Tally (job %s, guid %s)\n", job.VoucherType, job.JobID, input.GUID)
-	}
-
-	return jobResultBody{
-		JobID: job.JobID, Status: "SUCCESS",
-		TallyGUID: input.GUID, TallyResponse: respXML,
-	}
-}
-
-// toWriterVoucherInput converts TallyVoucherInput (from JSON) to writer.VoucherInput.
-func toWriterVoucherInput(in TallyVoucherInput) (writer.VoucherInput, error) {
-	date, err := time.Parse("20060102", in.Date)
-	if err != nil {
-		return writer.VoucherInput{}, fmt.Errorf("parse date %q: %w", in.Date, err)
-	}
-
-	action := writer.ActionCreate
-	switch in.Action {
-	case "ALTER":
-		action = writer.ActionAlter
-	case "CANCEL":
-		action = writer.ActionCancel
-	}
-
-	ledgers := make([]writer.LedgerEntryInput, 0, len(in.LedgerEntries))
-	for _, le := range in.LedgerEntries {
-		bills := make([]writer.BillAllocationInput, 0, len(le.BillAllocations))
-		for _, ba := range le.BillAllocations {
-			var dueDate time.Time
-			if ba.DueDate != "" {
-				dueDate, _ = time.Parse("20060102", ba.DueDate)
+		if len(jobs) == 0 || err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(pollInterval):
 			}
-			bills = append(bills, writer.BillAllocationInput{
-				Name:     ba.Name,
-				BillType: ba.BillType,
-				Amount:   ba.Amount,
-				DueDate:  dueDate,
-			})
 		}
-		ledgers = append(ledgers, writer.LedgerEntryInput{
-			LedgerName:       le.LedgerName,
-			IsDeemedPositive: le.IsDeemedPositive,
-			IsPartyLedger:    le.IsPartyLedger,
-			Amount:           le.Amount,
-			BillAllocations:  bills,
-		})
 	}
-
-	inventory := make([]writer.InventoryEntryInput, 0, len(in.InventoryEntries))
-	for _, ie := range in.InventoryEntries {
-		inventory = append(inventory, writer.InventoryEntryInput{
-			StockItemName: ie.StockItemName,
-			GodownName:    "",
-			Rate:          ie.Rate,
-			RateUOM:       ie.RateUOM,
-			Amount:        ie.Amount,
-			BilledQty:     ie.BilledQty,
-			BilledQtyUOM:  ie.BilledQtyUOM,
-			HSNCode:       ie.HSNCode,
-			AccountLedger: ie.AccountLedger,
-		})
-	}
-
-	var refDate time.Time
-	if in.ReferenceDate != "" {
-		refDate, _ = time.Parse("20060102", in.ReferenceDate)
-	}
-
-	return writer.VoucherInput{
-		Action:           action,
-		GUID:             in.GUID,
-		VoucherType:      in.VoucherType,
-		ObjView:          in.ObjView,
-		Date:             date,
-		VoucherNumber:    in.VoucherNumber,
-		ReferenceNumber:  in.ReferenceNumber,
-		ReferenceDate:    refDate,
-		PartyLedgerName:  in.PartyLedgerName,
-		Narration:        in.Narration,
-		IsInvoice:        in.IsInvoice,
-		PlaceOfSupply:    in.PlaceOfSupply,
-		IsRCMApplicable:  in.IsRCMApplicable,
-		LedgerEntries:    ledgers,
-		InventoryEntries: inventory,
-	}, nil
 }
 
-// reportResult POSTs the job outcome to POST /connector/sync-result.
-func reportResult(ctx context.Context, httpClient *http.Client, cloudURL, token, companyID string, result jobResultBody) error {
-	result.CompanyID = companyID
-	payload, err := json.Marshal(result)
-	if err != nil {
-		return err
-	}
+// pollJobs asks the site for pending ERP→Tally jobs.
+func pollJobs(ctx context.Context, cloudURL, token, companyID string) ([]pendingJob, error) {
+	var jobs []pendingJob
+	err := site.FromToken(cloudURL, token).Call(ctx, "pending_jobs", map[string]interface{}{"tally_company": companyID}, &jobs)
+	return jobs, err
+}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", cloudURL+"/connector/sync-result", bytes.NewReader(payload))
-	if err != nil {
-		return err
+// executeJob posts a job's import XML documents to Tally in order and stops at the first failure.
+func executeJob(ctx context.Context, client *tally.Client, job pendingJob) jobResultBody {
+	if len(job.Requests) == 0 {
+		return jobResultBody{JobID: job.JobID, Status: "ERROR", ErrorMessage: "job has nothing to send"}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	var last string
+	for i, body := range job.Requests {
+		resp, err := client.Post(ctx, body)
+		if err != nil {
+			// Tally not reachable / timed out: not a verdict on the data, so let the site retry.
+			return jobResultBody{JobID: job.JobID, Status: "ERROR", Retryable: true,
+				ErrorMessage: "Tally import HTTP: " + err.Error(), TallyResponse: last}
+		}
+		last = string(resp)
+		result, perr := parser.ParseTallyError(last)
+		rejected := perr != nil || result.Errors > 0 || (result.LineError != "" && result.Created == 0 && result.Altered == 0)
+		if rejected {
+			msg := "Tally error: " + result.LineError
+			if perr != nil {
+				msg = perr.Error()
+			}
+			// A master that already exists is fine: the registry on the site just had not seen it yet.
+			if isMaster(body) && strings.Contains(strings.ToLower(msg), "already exists") {
+				continue
+			}
+			fmt.Printf("Reverse sync: Tally rejected job %s (request %d/%d): %s\n", job.JobID, i+1, len(job.Requests), msg)
+			return jobResultBody{JobID: job.JobID, Status: "ERROR", ErrorMessage: msg, TallyResponse: last}
+		}
+	}
+	fmt.Printf("Reverse sync: %s %s done in Tally (job %s, guid %s)\n", job.Action, job.VoucherType, job.JobID, job.GUID)
+	return jobResultBody{JobID: job.JobID, Status: "SUCCESS", TallyResponse: last}
+}
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+func isMaster(requestXML string) bool {
+	return strings.Contains(requestXML, "<REPORTNAME>All Masters</REPORTNAME>")
+}
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("sync-result returned %d: %s", resp.StatusCode, string(body))
+// reportResult tells the site how a job turned out.
+func reportResult(ctx context.Context, cloudURL, token, companyID string, result jobResultBody) error {
+	if result.JobID == "" {
+		return errors.New("result has no job id")
 	}
-	return nil
+	return site.FromToken(cloudURL, token).Call(ctx, "job_result", map[string]interface{}{
+		"tally_company": companyID,
+		"result":        result,
+	}, nil)
 }

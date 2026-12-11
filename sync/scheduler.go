@@ -1,18 +1,19 @@
 package sync
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"sync"
 	"time"
 
+	"github.com/tallybridge/connector/site"
 	"github.com/tallybridge/connector/store"
 	"github.com/tallybridge/connector/tally"
 	"github.com/tallybridge/connector/tally/reader"
 )
+
+// ConnectorVersion is reported to the site on every heartbeat.
+const ConnectorVersion = "0.2.0"
 
 // Scheduler runs the periodic delta sync cycle (Step 19).
 type Scheduler struct {
@@ -50,32 +51,21 @@ func (s *Scheduler) sendHeartbeat(tallyCounts map[string]interface{}) {
 		tallyStatus = "ONLINE"
 	}
 
-	payload := map[string]interface{}{
-		"companyId":        s.companyID,
-		"tallyStatus":      tallyStatus,
-		"openCompany":      s.companyName,
-		"pendingLocalJobs": 0,
+	company := s.companyID
+	if company == "" {
+		company = s.companyName
 	}
-	if len(tallyCounts) > 0 {
-		payload["tallyCounts"] = tallyCounts
+	params := map[string]interface{}{
+		"tally_company":      company,
+		"status":             tallyStatus,
+		"connector_version":  ConnectorVersion,
+		"pending_local_jobs": 0,
 	}
-
-	body, _ := json.Marshal(payload)
-
-	req, err := http.NewRequest("POST", s.cloudURL+"/connector/heartbeat", bytes.NewReader(body))
-	if err != nil {
-		fmt.Printf("Heartbeat error (build request): %v\n", err)
-		return
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := site.FromToken(s.cloudURL, s.machineToken).Call(ctx, "heartbeat", params, nil); err != nil {
+		fmt.Printf("Heartbeat error: %v\n", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.machineToken)
-
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-	if err != nil {
-		fmt.Printf("Heartbeat error (send): %v\n", err)
-		return
-	}
-	resp.Body.Close()
 }
 
 // fetchTallyCounts queries Tally for voucher and master counts.

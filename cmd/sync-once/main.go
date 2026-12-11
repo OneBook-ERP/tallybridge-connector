@@ -19,7 +19,7 @@ func main() {
 
 	tallyURL := db.GetConfig("tally_url")
 	if tallyURL == "" {
-		tallyURL = "http://192.168.1.12:9000"
+		tallyURL = tally.DefaultTallyAddr
 	}
 	cloudURL := db.GetConfig("cloud_url")
 	machineToken := db.GetConfig("machine_token")

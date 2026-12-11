@@ -31,10 +31,12 @@ func main() {
 	}
 
 	// 2. Initialize Tally Client
-	tclient := tally.NewClient(
-		tally.WithTimeout(30*time.Second),
-		tally.WithAddr("http://192.168.1.12:9000"),
-	)
+	// Address: the URL saved in setup, else TALLY_ADDR, else http://localhost:9000.
+	tallyOpts := []tally.ClientOption{tally.WithTimeout(30 * time.Second)}
+	if saved := db.GetConfig("tally_url"); saved != "" {
+		tallyOpts = append(tallyOpts, tally.WithAddr(saved))
+	}
+	tclient := tally.NewClient(tallyOpts...)
 
 	// Create an instance of the app structure
 	app := NewApp(db, tclient)
